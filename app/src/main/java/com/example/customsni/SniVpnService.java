@@ -27,6 +27,7 @@ public class SniVpnService extends VpnService {
     private static final int CONNECT_TIMEOUT_MS = 15000;
     private static final int SOCKET_TIMEOUT_MS = 60000;
     private static final int BUFFER_SIZE = 16384;
+    private static final int MAX_CLIENT_HELLO_BYTES = 16384;
 
     private ParcelFileDescriptor vpnInterface;
     private ServerSocket proxyServer;
@@ -66,9 +67,14 @@ public class SniVpnService extends VpnService {
                 }
             }
 
-            String text = (upstreamHost != null && upstreamPort > 0)
-                    ? "Connected via Proxy: " + upstreamHost + ":" + upstreamPort
-                    : "Connected (Direct Internet)";
+            String text;
+            if (upstreamHost != null && upstreamPort > 0) {
+                text = customSni.isEmpty()
+                        ? "Proxy: " + upstreamHost + ":" + upstreamPort
+                        : "Proxy: " + upstreamHost + ":" + upstreamPort + " | SNI: " + customSni;
+            } else {
+                text = "Connected (Direct Internet)";
+            }
 
             Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
                     .setContentTitle("Custom SNI VPN")
@@ -176,6 +182,9 @@ public class SniVpnService extends VpnService {
                 return;
             }
 
+            String[] parts = requestLine.split(" ");
+            String method = parts.length > 0 ? parts[0] : "";
+
             StringBuilder headers = new StringBuilder();
             String line;
             while ((line = readLineAscii(clientIn)) != null && !line.isEmpty()) {
@@ -187,11 +196,34 @@ public class SniVpnService extends VpnService {
 
             if (upstreamHost != null && upstreamPort > 0) {
                 remote = connectProtected(upstreamHost, upstreamPort);
+                InputStream remoteIn = remote.getInputStream();
                 OutputStream remoteOut = remote.getOutputStream();
+
                 String forwardReq = requestLine + "\r\n" + headers + "\r\n";
                 remoteOut.write(forwardReq.getBytes(StandardCharsets.ISO_8859_1));
                 remoteOut.flush();
-                relayBidirectional(clientIn, clientOut, remote.getInputStream(), remoteOut);
+
+                if ("CONNECT".equalsIgnoreCase(method) && !customSni.isEmpty()) {
+                    // Forward proxy response headers (e.g., HTTP/1.1 200 Connection Established)
+                    byte[] proxyResp = readHttpHeadersRaw(remoteIn);
+                    if (proxyResp == null || proxyResp.length == 0) {
+                        return;
+                    }
+                    clientOut.write(proxyResp);
+                    clientOut.flush();
+
+                    String statusLine = new String(proxyResp, StandardCharsets.ISO_8859_1);
+                    if (statusLine.contains(" 200 ")) {
+                        byte[] clientHello = readFirstTlsRecord(clientIn);
+                        if (clientHello != null && clientHello.length > 0) {
+                            byte[] patched = rewriteTlsSni(clientHello, customSni);
+                            remoteOut.write(patched);
+                            remoteOut.flush();
+                        }
+                    }
+                }
+
+                relayBidirectional(clientIn, clientOut, remoteIn, remoteOut);
             }
         } catch (Exception ignored) {
             // Connection dropped or timed out
@@ -199,6 +231,171 @@ public class SniVpnService extends VpnService {
             closeQuietly(remote);
             closeQuietly(client);
         }
+    }
+
+    private byte[] readHttpHeadersRaw(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        int prev3 = 0, prev2 = 0, prev1 = 0, b;
+        while ((b = in.read()) != -1) {
+            out.write(b);
+            if (prev3 == '\r' && prev2 == '\n' && prev1 == '\r' && b == '\n') {
+                break;
+            }
+            if (prev1 == '\n' && b == '\n') {
+                break;
+            }
+            prev3 = prev2;
+            prev2 = prev1;
+            prev1 = b;
+            if (out.size() > 16384) {
+                break;
+            }
+        }
+        return out.size() > 0 ? out.toByteArray() : null;
+    }
+
+    private byte[] readFirstTlsRecord(InputStream in) throws IOException {
+        byte[] header = new byte[5];
+        int first = in.read();
+        if (first == -1) {
+            return null;
+        }
+        header[0] = (byte) first;
+        if (first != 0x16) {
+            // Not a TLS Handshake record; pass through what we read
+            return new byte[]{header[0]};
+        }
+        if (!readFully(in, header, 1, 4)) {
+            return null;
+        }
+        int recLen = readU16(header, 3);
+        if (recLen <= 0 || recLen > MAX_CLIENT_HELLO_BYTES) {
+            return header;
+        }
+        byte[] full = new byte[5 + recLen];
+        System.arraycopy(header, 0, full, 0, 5);
+        if (!readFully(in, full, 5, recLen)) {
+            return full;
+        }
+        return full;
+    }
+
+    private boolean readFully(InputStream in, byte[] buf, int offset, int length) throws IOException {
+        int total = 0;
+        while (total < length) {
+            int n = in.read(buf, offset + total, length - total);
+            if (n == -1) {
+                return false;
+            }
+            total += n;
+        }
+        return true;
+    }
+
+    private byte[] rewriteTlsSni(byte[] data, String newSni) {
+        try {
+            if (data == null || data.length < 43) {
+                return data;
+            }
+            if ((data[0] & 0xFF) != 0x16) { // TLS Handshake
+                return data;
+            }
+            int recLen = readU16(data, 3);
+            if (5 + recLen != data.length) {
+                return data;
+            }
+            if ((data[5] & 0xFF) != 0x01) { // ClientHello
+                return data;
+            }
+            int hsLen = readU24(data, 6);
+            int pos = 9; // start of client_version
+            pos += 2; // client_version
+            pos += 32; // random
+
+            if (pos >= data.length) {
+                return data;
+            }
+            int sessionIdLen = data[pos] & 0xFF;
+            pos += 1 + sessionIdLen;
+
+            if (pos + 2 > data.length) {
+                return data;
+            }
+            int cipherSuitesLen = readU16(data, pos);
+            pos += 2 + cipherSuitesLen;
+
+            if (pos + 1 > data.length) {
+                return data;
+            }
+            int compMethodsLen = data[pos] & 0xFF;
+            pos += 1 + compMethodsLen;
+
+            if (pos + 2 > data.length) {
+                return data;
+            }
+            int extTotalPos = pos;
+            int extTotalLen = readU16(data, pos);
+            pos += 2;
+            int extEnd = pos + extTotalLen;
+            if (extEnd > data.length) {
+                return data;
+            }
+
+            while (pos + 4 <= extEnd) {
+                int extType = readU16(data, pos);
+                int extLen = readU16(data, pos + 2);
+                int extDataEnd = pos + 4 + extLen;
+                if (extDataEnd > extEnd) {
+                    return data;
+                }
+                if (extType == 0x0000) { // server_name (SNI)
+                    byte[] sniBytes = newSni.getBytes(StandardCharsets.US_ASCII);
+                    int newListLen = 1 + 2 + sniBytes.length;
+                    int newExtDataLen = 2 + newListLen;
+                    byte[] newExt = new byte[4 + newExtDataLen];
+                    writeU16(newExt, 0, 0x0000);
+                    writeU16(newExt, 2, newExtDataLen);
+                    writeU16(newExt, 4, newListLen);
+                    newExt[6] = 0x00; // host_name
+                    writeU16(newExt, 7, sniBytes.length);
+                    System.arraycopy(sniBytes, 0, newExt, 9, sniBytes.length);
+
+                    int delta = newExt.length - (4 + extLen);
+                    byte[] out = new byte[data.length + delta];
+                    System.arraycopy(data, 0, out, 0, pos);
+                    System.arraycopy(newExt, 0, out, pos, newExt.length);
+                    System.arraycopy(data, extDataEnd, out, pos + newExt.length, data.length - extDataEnd);
+
+                    writeU16(out, 3, recLen + delta);
+                    writeU24(out, 6, hsLen + delta);
+                    writeU16(out, extTotalPos, extTotalLen + delta);
+                    return out;
+                }
+                pos = extDataEnd;
+            }
+        } catch (Exception ignored) {
+            return data;
+        }
+        return data;
+    }
+
+    private int readU16(byte[] b, int off) {
+        return ((b[off] & 0xFF) << 8) | (b[off + 1] & 0xFF);
+    }
+
+    private int readU24(byte[] b, int off) {
+        return ((b[off] & 0xFF) << 16) | ((b[off + 1] & 0xFF) << 8) | (b[off + 2] & 0xFF);
+    }
+
+    private void writeU16(byte[] b, int off, int val) {
+        b[off] = (byte) ((val >>> 8) & 0xFF);
+        b[off + 1] = (byte) (val & 0xFF);
+    }
+
+    private void writeU24(byte[] b, int off, int val) {
+        b[off] = (byte) ((val >>> 16) & 0xFF);
+        b[off + 1] = (byte) ((val >>> 8) & 0xFF);
+        b[off + 2] = (byte) (val & 0xFF);
     }
 
     private Socket connectProtected(String host, int port) throws IOException {
