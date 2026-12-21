@@ -40,11 +40,6 @@ public class MainActivity extends AppCompatActivity {
 
         btnConnect.setOnClickListener(v -> {
             if (!isRunning) {
-                String sni = etSni.getText().toString().trim();
-                if (sni.isEmpty()) {
-                    Toast.makeText(this, "SNI tidak boleh kosong", Toast.LENGTH_SHORT).show();
-                    return;
-                }
                 Intent intent = VpnService.prepare(this);
                 if (intent != null) {
                     vpnLauncher.launch(intent);
@@ -58,13 +53,21 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void startVpn() {
+        String sni = etSni.getText().toString().trim();
+        String proxy = etProxy.getText().toString().trim();
         Intent intent = new Intent(this, SniVpnService.class);
-        intent.putExtra("SNI", etSni.getText().toString().trim());
-        intent.putExtra("PROXY", etProxy.getText().toString().trim());
+        intent.putExtra("SNI", sni);
+        intent.putExtra("PROXY", proxy);
         startService(intent);
         isRunning = true;
         btnConnect.setText("STOP VPN");
-        tvStatus.setText("Status: Connected (SNI: " + etSni.getText().toString().trim() + ")");
+        if (!proxy.isEmpty()) {
+            tvStatus.setText("Status: Connected (Proxy: " + proxy + ")");
+        } else if (!sni.isEmpty()) {
+            tvStatus.setText("Status: Connected (Direct, SNI: " + sni + ")");
+        } else {
+            tvStatus.setText("Status: Connected (Direct)");
+        }
     }
 
     private void stopVpn() {
