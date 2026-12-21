@@ -1,10 +1,14 @@
 package com.example.customsni;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.content.Intent;
 import android.net.ProxyInfo;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
+import androidx.core.app.NotificationCompat;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -13,12 +17,13 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class SniVpnService extends VpnService {
+    private static final String CHANNEL_ID = "custom_sni_vpn";
+    private static final int NOTIFICATION_ID = 1001;
     private static final int CONNECT_TIMEOUT_MS = 15000;
     private static final int SOCKET_TIMEOUT_MS = 60000;
     private static final int BUFFER_SIZE = 16384;
@@ -42,8 +47,40 @@ public class SniVpnService extends VpnService {
             customSni = sni != null ? sni.trim() : "";
             parseUpstreamProxy(intent.getStringExtra("PROXY"));
         }
+        startForegroundNotification();
         startVpn();
         return START_STICKY;
+    }
+
+    private void startForegroundNotification() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel channel = new NotificationChannel(
+                        CHANNEL_ID,
+                        "Custom SNI VPN",
+                        NotificationManager.IMPORTANCE_LOW
+                );
+                NotificationManager manager = getSystemService(NotificationManager.class);
+                if (manager != null) {
+                    manager.createNotificationChannel(channel);
+                }
+            }
+
+            String text = (upstreamHost != null && upstreamPort > 0)
+                    ? "Connected via Proxy: " + upstreamHost + ":" + upstreamPort
+                    : "Connected (Direct Internet)";
+
+            Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+                    .setContentTitle("Custom SNI VPN")
+                    .setContentText(text)
+                    .setSmallIcon(android.R.drawable.ic_lock_lock)
+                    .setOngoing(true)
+                    .build();
+
+            startForeground(NOTIFICATION_ID, notification);
+        } catch (Exception ignored) {
+            // Keep service running even if notification permission is restricted
+        }
     }
 
     private void parseUpstreamProxy(String rawProxy) {
@@ -78,15 +115,19 @@ public class SniVpnService extends VpnService {
             return;
         }
         try {
-            proxyServer = new ServerSocket(0, 64, InetAddress.getLoopbackAddress());
-            int proxyPort = proxyServer.getLocalPort();
-
             Builder builder = new Builder();
             builder.setSession("CustomSNI")
                     .addAddress("10.0.0.2", 32);
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", proxyPort));
+            boolean useUpstreamProxy = (upstreamHost != null && upstreamPort > 0);
+            if (useUpstreamProxy) {
+                InetAddress ipv4Loopback = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
+                proxyServer = new ServerSocket(0, 64, ipv4Loopback);
+                int proxyPort = proxyServer.getLocalPort();
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", proxyPort));
+                }
             }
 
             vpnInterface = builder.establish();
@@ -97,8 +138,10 @@ public class SniVpnService extends VpnService {
             }
 
             isRunning = true;
-            executor = Executors.newCachedThreadPool();
-            executor.execute(this::acceptLoop);
+            if (useUpstreamProxy && proxyServer != null) {
+                executor = Executors.newCachedThreadPool();
+                executor.execute(this::acceptLoop);
+            }
         } catch (IOException e) {
             stopVpn();
         }
@@ -133,54 +176,15 @@ public class SniVpnService extends VpnService {
                 return;
             }
 
-            String[] parts = requestLine.split(" ");
-            if (parts.length < 3) {
-                return;
-            }
-
-            String method = parts[0];
-            String target = parts[1];
-            String version = parts[2];
-
             StringBuilder headers = new StringBuilder();
-            String hostHeader = null;
             String line;
             while ((line = readLineAscii(clientIn)) != null && !line.isEmpty()) {
-                String lower = line.toLowerCase();
-                if (lower.startsWith("proxy-connection:")) {
+                if (line.toLowerCase().startsWith("proxy-connection:")) {
                     continue;
-                }
-                if (lower.startsWith("host:")) {
-                    hostHeader = line.substring(5).trim();
                 }
                 headers.append(line).append("\r\n");
             }
 
-            if ("CONNECT".equalsIgnoreCase(method)) {
-                handleConnect(client, clientIn, clientOut, target, requestLine, headers.toString());
-            } else {
-                remote = handleHttp(clientIn, clientOut, method, target, version, headers.toString(), hostHeader);
-            }
-        } catch (Exception ignored) {
-            // Connection dropped or timed out
-        } finally {
-            closeQuietly(remote);
-            closeQuietly(client);
-        }
-    }
-
-    private void handleConnect(
-            Socket client,
-            InputStream clientIn,
-            OutputStream clientOut,
-            String target,
-            String requestLine,
-            String headers
-    ) throws IOException {
-        Socket remote = null;
-        try {
-            String host;
-            int port;
             if (upstreamHost != null && upstreamPort > 0) {
                 remote = connectProtected(upstreamHost, upstreamPort);
                 OutputStream remoteOut = remote.getOutputStream();
@@ -188,83 +192,13 @@ public class SniVpnService extends VpnService {
                 remoteOut.write(forwardReq.getBytes(StandardCharsets.ISO_8859_1));
                 remoteOut.flush();
                 relayBidirectional(clientIn, clientOut, remote.getInputStream(), remoteOut);
-                return;
             }
-
-            int colon = target.lastIndexOf(':');
-            if (colon > 0) {
-                host = target.substring(0, colon);
-                port = Integer.parseInt(target.substring(colon + 1));
-            } else {
-                host = target;
-                port = 443;
-            }
-
-            remote = connectProtected(host, port);
-            clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
-            clientOut.flush();
-
-            relayBidirectional(clientIn, clientOut, remote.getInputStream(), remote.getOutputStream());
+        } catch (Exception ignored) {
+            // Connection dropped or timed out
         } finally {
             closeQuietly(remote);
             closeQuietly(client);
         }
-    }
-
-    private Socket handleHttp(
-            InputStream clientIn,
-            OutputStream clientOut,
-            String method,
-            String target,
-            String version,
-            String headers,
-            String hostHeader
-    ) throws IOException {
-        if (upstreamHost != null && upstreamPort > 0) {
-            Socket remote = connectProtected(upstreamHost, upstreamPort);
-            OutputStream remoteOut = remote.getOutputStream();
-            String forwardReq = method + " " + target + " " + version + "\r\n" + headers + "\r\n";
-            remoteOut.write(forwardReq.getBytes(StandardCharsets.ISO_8859_1));
-            remoteOut.flush();
-            relayBidirectional(clientIn, clientOut, remote.getInputStream(), remoteOut);
-            return remote;
-        }
-
-        URI uri = URI.create(target);
-        String host = uri.getHost();
-        int port = uri.getPort();
-        if (host == null && hostHeader != null) {
-            int colon = hostHeader.lastIndexOf(':');
-            if (colon > 0) {
-                host = hostHeader.substring(0, colon);
-                port = Integer.parseInt(hostHeader.substring(colon + 1));
-            } else {
-                host = hostHeader;
-            }
-        }
-        if (host == null || host.isEmpty()) {
-            return null;
-        }
-        if (port <= 0) {
-            port = "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
-        }
-
-        String path = uri.getRawPath();
-        if (path == null || path.isEmpty()) {
-            path = "/";
-        }
-        if (uri.getRawQuery() != null && !uri.getRawQuery().isEmpty()) {
-            path = path + "?" + uri.getRawQuery();
-        }
-
-        Socket remote = connectProtected(host, port);
-        OutputStream remoteOut = remote.getOutputStream();
-        String originReq = method + " " + path + " " + version + "\r\n" + headers + "\r\n";
-        remoteOut.write(originReq.getBytes(StandardCharsets.ISO_8859_1));
-        remoteOut.flush();
-
-        relayBidirectional(clientIn, clientOut, remote.getInputStream(), remoteOut);
-        return remote;
     }
 
     private Socket connectProtected(String host, int port) throws IOException {
@@ -354,6 +288,10 @@ public class SniVpnService extends VpnService {
             } catch (IOException ignored) {
             }
             vpnInterface = null;
+        }
+        try {
+            stopForeground(true);
+        } catch (Exception ignored) {
         }
         stopSelf();
     }
